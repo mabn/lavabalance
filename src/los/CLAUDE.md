@@ -28,6 +28,7 @@ Singleton `LosDO` (SQLite: games, game_players, players, meta, counts, rank_hist
 - Admin view = `?includePrivate=true` granted only to an admin; answered `no-store`. Public GETs `max-age=60`.
 - Game-level numbers (`predictedWin` — computed on read, never stored —, `avgLosBefore`, `teamStats`) come from full ratings BEFORE private/LOS blanking.
 - Derived data (`counts`, `rank`/`public_rank`/`ranked`/`inactive`, `rank_history`) is written by upload (`bumpCount`, `refreshRanks`) or admin rebuild — never by a read.
+- `games.ord` (place in (start_time, id) order, 1 = oldest) backs the numbered games pager; `insertGame` shifts the later games on a late arrival. `games.roster` is a JSON copy of the game's raw `game_players` columns (`ROSTER_COPY_COLUMNS`) that every list view reads; `writeRosterCopies` must run after ANY write to `game_players` (upload and rebase today). `game_players` stays the truth (rebase reads it); a NULL copy falls back to it. Pinned by `test/gamesList.workers.test.ts`.
 - Constructor order is load-bearing: `ensureSchema` → `migrateColumns` → `ensurePlayerIndexes` → `ensureDerived(added)`. New column = `migrateColumns` entry; index on it goes in `ensurePlayerIndexes`, not the CREATE TABLE.
 - Each ranking ORDER BY must be an index scan; nullable change columns need one index per direction with the `IS NULL` key repeated verbatim.
 - `reset()` drops `counts` and `rank_history` too.

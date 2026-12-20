@@ -94,6 +94,23 @@ export interface PollState extends PollTally {
 /** SQLite caps bound parameters per statement at 100; IN(...) lists chunk under it. */
 const SQL_MAX_BIND_PARAMS = 100;
 
+/** The game_players columns games.roster copies, in its array order —
+ * everything wireRosterRow reads. */
+const ROSTER_COPY_COLUMNS = [
+  "user_id",
+  "name",
+  "team",
+  "won",
+  "faction",
+  "bar_skill",
+  "bar_rank",
+  "game_number",
+  "mu_before",
+  "sigma_before",
+  "mu_after",
+  "sigma_after",
+] as const;
+
 /** The maintained row counts (the `counts` table) a read may ask for. */
 type CountKey = "players" | "players_ranked" | "games" | "games_rated";
 
@@ -574,7 +591,19 @@ export class LosDO extends DurableObject<LosEnv> {
         -- The replay's startmetalstorage modoption (NULL: not recorded, i.e.
         -- the row predates the column). What rebase re-judges the start-metal
         -- rule by (lava.ts startMetalReason).
-        start_metal_storage REAL
+        start_metal_storage REAL,
+        -- This game's place in the list's order, (start_time, id) ascending,
+        -- 1 = the oldest: the numbered Games pager's index (see games()).
+        -- Maintained by insertGame, which renumbers the games after a late
+        -- arrival; seeded by renumberGames for rows stored before it.
+        ord INTEGER,
+        -- A copy of this game's game_players rows (writeRosterCopies), so a
+        -- page of games reads one row per game instead of ~17: the list views
+        -- read the roster from here, rebase and the per-player queries still
+        -- read game_players, which stays the truth. Raw columns only (see
+        -- ROSTER_COPY_COLUMNS), never the derived LOS, so a change to how LOS
+        -- is shown needs no rewrite. NULL = not copied yet; readers fall back.
+        roster TEXT
       );
       -- The list orders by (start_time, id) — the id tiebreak is part of the
       -- keyset cursor too — so both indexes carry it; without it every page
@@ -855,6 +884,8 @@ export class LosDO extends DurableObject<LosEnv> {
     // fact only the upload carries, so rows stored before the column have no
     // source to be rebuilt from and keep NULL.
     add("game_players", "bar_rank", "INTEGER");
+    add("games", "ord", "INTEGER");
+    add("games", "roster", "TEXT");
     return added;
   }
 
@@ -862,6 +893,10 @@ export class LosDO extends DurableObject<LosEnv> {
    * not created with the table. */
   private ensurePlayerIndexes(): void {
     this.sql.exec(`
+      -- Not a players index, but it is here for the same reason: games.ord is
+      -- a migrated column (see games()). Not UNIQUE: insertGame shifts the
+      -- later games up by one in a single UPDATE, which would collide midway.
+      CREATE INDEX IF NOT EXISTS idx_games_ord ON games (ord);
       -- The whole leaderboard in order: the admin's ranking page and the
       -- refreshRanks walk.
       CREATE INDEX IF NOT EXISTS idx_players_ranking ON players (los DESC, user_id);
@@ -943,6 +978,8 @@ export class LosDO extends DurableObject<LosEnv> {
     }
     this.setMeta("unranked_reason_label", "3");
     if (added.has("tier") || this.getMeta("tiers_seeded") !== "1") this.seedTiers();
+    if (added.has("ord")) this.renumberGames();
+    if (added.has("roster")) this.copyAllRosters();
     // Nothing to rebuild when every derived column was already populated and
     // the counts are seeded. A column this construction ADDED still holds its
     // default for every existing row, so its contents have to be computed.
@@ -969,6 +1006,26 @@ export class LosDO extends DurableObject<LosEnv> {
         `LosDO: derived data rebuilt (${players} players, ${games} games, ${changed} rows written, ` +
           `${this.count("players_ranked")} ranked)`,
       );
+    });
+  }
+
+  /** Number every game by its place in (start_time, id) order, 1 = the oldest
+   * — once, for a store from before games.ord. One write per game. */
+  private renumberGames(): void {
+    this.ctx.storage.transactionSync(() => {
+      let ord = 0;
+      const ids = [...this.sql.exec(`SELECT id FROM games ORDER BY start_time, id`)].map((r) => r.id);
+      for (const id of ids) this.sql.exec(`UPDATE games SET ord = ? WHERE id = ?`, ++ord, id);
+      console.log(`LosDO: games numbered for the pager (${ord} games)`);
+    });
+  }
+
+  /** Fill games.roster for every game — once, for a store from before it. */
+  private copyAllRosters(): void {
+    this.ctx.storage.transactionSync(() => {
+      const ids = [...this.sql.exec(`SELECT id FROM games`)].map((r) => String(r.id));
+      this.writeRosterCopies(ids);
+      console.log(`LosDO: roster copies written (${ids.length} games)`);
     });
   }
 
@@ -1464,6 +1521,8 @@ export class LosDO extends DurableObject<LosEnv> {
     this.setMeta("last_seq", String(seq));
     this.setMeta("head_start_time", headTime);
     this.setMeta("head_id", headId);
+    // Every game from the point on had its transitions cleared and refolded.
+    this.writeRosterCopies(ids);
     // A rebase from the first game IS the refold an algorithm change needs, so
     // the store now carries the version of the rule that produced its ratings.
     this.setMeta("algo_version", ALGO_VERSION);
@@ -1538,6 +1597,7 @@ export class LosDO extends DurableObject<LosEnv> {
         this.insertGame(game, null, "ignored", uploadedAt, why);
         gamesStored++;
         for (const p of game.players) this.insertGamePlayer(game, p, null);
+        this.writeRosterCopies([game.id]);
         out.ignored.push({
           id: game.id,
           startTime: game.startTime,
@@ -1559,6 +1619,7 @@ export class LosDO extends DurableObject<LosEnv> {
       gamesStored++;
       const byUser = new Map(transitions.map((t) => [t.userId, t]));
       for (const p of game.players) this.insertGamePlayer(game, p, byUser.get(p.userId)!);
+      this.writeRosterCopies([game.id]);
       for (const s of states) {
         stateCache.set(s.userId, s);
         this.upsertPlayer(s);
@@ -1603,11 +1664,23 @@ export class LosDO extends DurableObject<LosEnv> {
     uploadedAt: string,
     unrankedReason: UnrankedReason | null = null,
   ): void {
+    // Its place in the list: one after the game just before it. Every game
+    // AFTER it moves up one — none at all for the usual upload, which is the
+    // newest game; a replay that arrives late shifts only the games since.
+    const prev = [
+      ...this.sql.exec(
+        `SELECT ord FROM games WHERE (start_time, id) < (?, ?) ORDER BY start_time DESC, id DESC LIMIT 1`,
+        game.startTime,
+        game.id,
+      ),
+    ][0];
+    const ord = prev == null ? 1 : Number(prev.ord) + 1;
+    this.sql.exec(`UPDATE games SET ord = ord + 1 WHERE (start_time, id) > (?, ?)`, game.startTime, game.id);
     this.sql.exec(
       `INSERT INTO games
          (id, seq, start_time, duration_ms, map, engine_version, game_version,
-          winner_team, status, uploaded_at, unranked_reason, lobby, start_metal_storage)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          winner_team, status, uploaded_at, unranked_reason, lobby, start_metal_storage, ord)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       game.id,
       seq,
       game.startTime,
@@ -1621,6 +1694,7 @@ export class LosDO extends DurableObject<LosEnv> {
       unrankedReason,
       game.lobby == null ? null : JSON.stringify(game.lobby),
       game.startMetalStorage,
+      ord,
     );
   }
 
@@ -2997,9 +3071,9 @@ export class LosDO extends DurableObject<LosEnv> {
    *   • keyset (`afterTime`+`afterId`, the API's original contract) — stable
    *     under inserts, since new games only prepend;
    *   • numbered (`page`, 1-based, with `limit` as the page size) — for the
-   *     Games page's pager, which needs "page N of M" and a total. Offset paging
-   *     is fine here: a year of lava is a few thousand rows on an indexed
-   *     ORDER BY, and the tail of the list never moves under a reader.
+   *     Games page's pager, which needs "page N of M" and a total. Served as
+   *     a range of the materialized `games.ord`, so a deep page costs what
+   *     page 1 does (OFFSET billed every skipped row).
    * Ignored games are included by default, flagged `ignored: true`;
    * `ratedOnly` narrows to fold games.
    */
@@ -3024,17 +3098,34 @@ export class LosDO extends DurableObject<LosEnv> {
     }
     if (opts.ratedOnly) where.push(`status = 'rated'`);
     const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
-    const rows = [
-      ...this.sql.exec(
-        `SELECT id, start_time, duration_ms, map, winner_team, status, unranked_reason, excluded FROM games
-          ${whereSql}
-          ORDER BY start_time DESC, id DESC LIMIT ? OFFSET ?`,
-        ...binds,
-        limit,
-        page ? (page - 1) * limit : 0,
-      ),
-    ];
-    const rosters = this.rostersFor(rows.map((r) => String(r.id)));
+    const cols = `id, start_time, duration_ms, map, winner_team, status, unranked_reason, excluded, roster`;
+    const total = this.count(opts.ratedOnly ? "games_rated" : "games");
+    // A numbered page of the whole list is a range of games.ord: OFFSET would
+    // step over every skipped index entry, and SQLite bills each one as a row
+    // read — page 14 at 100 per page paid 1,300 rows for nothing. Page N
+    // newest-first ends at ord total-(N-1)·limit, so it costs `limit` rows at
+    // any depth. The rated-only list has no ordinal of its own (status moves
+    // on a re-run) and keeps OFFSET; nothing in the UI pages it deep.
+    const rows =
+      page != null && !keyset && !opts.ratedOnly
+        ? [
+            ...this.sql.exec(
+              `SELECT ${cols} FROM games WHERE ord <= ? ORDER BY ord DESC LIMIT ?`,
+              total - (page - 1) * limit,
+              limit,
+            ),
+          ]
+        : [
+            ...this.sql.exec(
+              `SELECT ${cols} FROM games
+                ${whereSql}
+                ORDER BY start_time DESC, id DESC LIMIT ? OFFSET ?`,
+              ...binds,
+              limit,
+              page ? (page - 1) * limit : 0,
+            ),
+          ];
+    const rosters = this.rosterCopies(rows, "id");
     const hidden = this.hiddenInRosters(rosters, opts.includePrivate === true);
     const games: WireGame[] = rows.map((r) => this.wireGame(r, rosters, hidden));
     const last = games.length === limit ? games[games.length - 1] : null;
@@ -3045,7 +3136,7 @@ export class LosDO extends DurableObject<LosEnv> {
       perPage: limit,
       // The whole collection (the maintained count), whichever page or cursor
       // this is — never a COUNT(*) over the table.
-      total: this.count(opts.ratedOnly ? "games_rated" : "games"),
+      total,
       lastSeq: this.lastSeq(),
     };
   }
@@ -3057,14 +3148,14 @@ export class LosDO extends DurableObject<LosEnv> {
     const rows = [
       ...this.sql.exec(
         `SELECT id, seq, start_time, duration_ms, map, engine_version, game_version,
-                winner_team, status, uploaded_at, unranked_reason, excluded, lobby
+                winner_team, status, uploaded_at, unranked_reason, excluded, lobby, roster
            FROM games WHERE id = ?`,
         id,
       ),
     ];
     if (!rows.length) return null;
     const r = rows[0];
-    const rosters = this.rostersFor([id]);
+    const rosters = this.rosterCopies(rows, "id");
     const game = this.wireGame(r, rosters, this.hiddenInRosters(rosters, opts.includePrivate === true));
     return {
       ...game,
@@ -3186,6 +3277,52 @@ export class LosDO extends DurableObject<LosEnv> {
   }
 
   /** Bulk-load the rosters of the given game ids, chunked under the bind cap. */
+  /**
+   * Rewrite games.roster for these games from their game_players rows. Called
+   * wherever those rows are written: the upload (per game) and rebase (the
+   * whole refolded range). ~17 reads + 1 write per game, paid once per write
+   * instead of on every page that shows the game.
+   */
+  private writeRosterCopies(gameIds: string[]): void {
+    for (let i = 0; i < gameIds.length; i += SQL_MAX_BIND_PARAMS) {
+      const chunk = gameIds.slice(i, i + SQL_MAX_BIND_PARAMS);
+      const byGame = new Map<string, SqlStorageValue[][]>(chunk.map((id) => [id, []]));
+      for (const r of this.sql.exec(
+        `SELECT game_id, ${ROSTER_COPY_COLUMNS.join(", ")}
+           FROM game_players WHERE game_id IN (${chunk.map(() => "?").join(",")})`,
+        ...chunk,
+      )) {
+        byGame.get(String(r.game_id))?.push(ROSTER_COPY_COLUMNS.map((c) => r[c]));
+      }
+      for (const [id, rows] of byGame) {
+        this.sql.exec(`UPDATE games SET roster = ? WHERE id = ?`, JSON.stringify(rows), id);
+      }
+    }
+  }
+
+  /**
+   * The rosters of games read WITH their `roster` column (keyed by the row's
+   * `idKey` column): decoded from the copy, and from game_players for any
+   * game that has none yet. Same shape as rostersFor.
+   */
+  private rosterCopies(rows: Record<string, SqlStorageValue>[], idKey: string): Map<string, WirePlayer[]> {
+    const out = new Map<string, WirePlayer[]>();
+    const missing: string[] = [];
+    for (const r of rows) {
+      const id = String(r[idKey]);
+      if (r.roster == null) {
+        missing.push(id);
+        continue;
+      }
+      const players = (JSON.parse(String(r.roster)) as SqlStorageValue[][]).map((v) =>
+        wireRosterRow(Object.fromEntries(ROSTER_COPY_COLUMNS.map((c, i) => [c, v[i]]))),
+      );
+      out.set(id, players);
+    }
+    if (missing.length) for (const [id, players] of this.rostersFor(missing)) out.set(id, players);
+    return out;
+  }
+
   private rostersFor(gameIds: string[]): Map<string, WirePlayer[]> {
     const out = new Map<string, WirePlayer[]>();
     for (let i = 0; i < gameIds.length; i += SQL_MAX_BIND_PARAMS) {
@@ -3245,7 +3382,7 @@ export class LosDO extends DurableObject<LosEnv> {
         `SELECT gp.game_id, gp.team, gp.won, gp.game_number,
                 gp.mu_before, gp.sigma_before, gp.mu_after, gp.sigma_after,
                 g.id, g.start_time, g.duration_ms, g.map, g.winner_team, g.status,
-                g.unranked_reason, g.excluded
+                g.unranked_reason, g.excluded, g.roster
            FROM game_players gp JOIN games g ON g.id = gp.game_id
           WHERE gp.user_id = ?
           ORDER BY gp.start_time DESC, gp.game_id DESC LIMIT ?`,
@@ -3303,7 +3440,7 @@ export class LosDO extends DurableObject<LosEnv> {
         `SELECT gp.game_id, gp.team, gp.won, gp.game_number,
                 gp.mu_before, gp.sigma_before, gp.mu_after, gp.sigma_after,
                 g.id, g.start_time, g.duration_ms, g.map, g.winner_team, g.status,
-                g.unranked_reason, g.excluded
+                g.unranked_reason, g.excluded, g.roster
            FROM game_players gp JOIN games g ON g.id = gp.game_id
           WHERE gp.user_id = ?
           ORDER BY gp.start_time DESC, gp.game_id DESC LIMIT ? OFFSET ?`,
@@ -3334,7 +3471,7 @@ export class LosDO extends DurableObject<LosEnv> {
     hideUserId: number | null = null,
     includePrivate = false,
   ) {
-    const rosters = this.rostersFor(rows.map((r) => String(r.game_id)));
+    const rosters = this.rosterCopies(rows, "game_id");
     // wireGame blanks EVERY private player in each roster (the same entries the
     // game page hides), keeping their Δ LOS. The subject of this page, when
     // private, is blanked harder still — no delta either, which is what its
