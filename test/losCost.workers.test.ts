@@ -129,6 +129,13 @@ describe("read cost", () => {
         expect(plan(sql)).not.toContain("SCAN players");
       }
 
+      // The numbered games page seeks games.ord, and a late arrival's shift
+      // walks only the games after it.
+      expect(plan(`SELECT id FROM games WHERE ord <= 40 ORDER BY ord DESC LIMIT 20`)).toContain(
+        "SEARCH games USING INDEX idx_games_ord (ord<?)",
+      );
+      expect(plan(`UPDATE games SET ord = ord + 1 WHERE (start_time, id) > ('2026', 'x')`)).toContain("SEARCH games");
+
       // Every SORT the PUBLIC ranking offers, both directions, taking its order
       // from an index rather than a temp b-tree. The change indexes lead with
       // `ranked` because that is the list every visitor loads — the public
@@ -196,9 +203,16 @@ describe("read cost", () => {
     expect(await cost("/api/ranking?perPage=50&includePrivate=true")).toBeLessThan(150); // 54
     expect(await cost("/api/players/905")).toBeLessThan(30); // 3
     expect(await cost("/api/players/905/history")).toBeLessThan(60); // 12
-    expect(await cost("/api/players/905/games?limit=10")).toBeLessThan(300); // 44
-    expect(await cost("/api/games?limit=25")).toBeLessThan(700); // 477 — 25 games + 400 roster rows
-    expect(await cost("/api/games/g1")).toBeLessThan(60); // 18
+    // Rosters come from the copy on the game row (games.roster), not 16-odd
+    // game_players rows per game: 477 for 25 games before it.
+    expect(await cost("/api/players/905/games?limit=10")).toBeLessThan(30); // 5
+    expect(await cost("/api/games?limit=25")).toBeLessThan(40); // 27
+    expect(await cost("/api/games/g1")).toBeLessThan(10); // 1
+    // A numbered page is a range of games.ord, so depth costs nothing: OFFSET
+    // billed every skipped row (page 14 at 100 per page read 1,300 for them).
+    const first = await cost("/api/games?page=1&limit=20");
+    expect(first).toBeLessThan(30); // 22
+    expect(await cost("/api/games?page=3&limit=20")).toBe(first);
     expect(await cost("/api/players/lookup?names=player101,player102")).toBeLessThan(30); // 6
 
     // Blanking a private player's rating must stay free: it is a set lookup on

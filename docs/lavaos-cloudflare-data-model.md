@@ -449,6 +449,17 @@ Isthmus via `unrateableReason`, which the offline oracle keeps using.
 
 Deliberate denormalizations (each bought a one-query feature):
 
+- `games.ord` — the game's place in the list's (start_time, id) order, 1 =
+  the oldest. The numbered games pager reads page N as `ord <= total −
+  (N−1)·limit ORDER BY ord DESC LIMIT limit`, a seek costing `limit` rows at
+  any depth; OFFSET billed every skipped row (page 14 at 100 per page: 1,300).
+  `insertGame` shifts the games after a late arrival up by one, usually none.
+- `games.roster` — a JSON copy of the game's `game_players` rows (raw
+  columns only, never derived LOS, so a display-formula change needs no
+  rewrite). The list views read it instead of ~17 `game_players` rows per
+  game; upload and rebase rewrite it (`writeRosterCopies`), ~17 reads + 1
+  write per game written. A NULL copy falls back to `game_players`.
+
 - `game_players.start_time` — replay ids are opaque hashes, so per-player time
   ordering needs the game's time; copying it makes the chart a single indexed
   scan with no join. ~25 bytes × 180k rows.
